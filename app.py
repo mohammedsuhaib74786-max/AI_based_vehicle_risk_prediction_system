@@ -1,7 +1,27 @@
+import os
+from datetime import datetime, timedelta, timezone
+
 import streamlit as st
 import pandas as pd
 import numpy as np
 import joblib
+from bson import ObjectId
+from pymongo.errors import PyMongoError
+from streamlit.errors import StreamlitSecretNotFoundError
+
+from storage import (
+    UserAlreadyExistsError,
+    add_vehicle,
+    authenticate_user,
+    confirm_failure,
+    connect_to_mongodb,
+    get_assessments,
+    get_confirmed_failures,
+    get_open_assessments,
+    register_user,
+    save_assessment,
+    summarize_confirmed_failures,
+)
 
 # ==================================================
 # PAGE CONFIGURATION
@@ -13,6 +33,48 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed"
 )
+
+
+def configured_value(name, default=None):
+    value = os.getenv(name)
+    if value:
+        return value
+    try:
+        return st.secrets.get(name, default)
+    except StreamlitSecretNotFoundError:
+        return default
+
+
+@st.cache_resource
+def get_database(uri, database_name):
+    return connect_to_mongodb(uri, database_name)
+
+
+mongo_uri = configured_value("MONGODB_URI")
+database_name = configured_value("MONGODB_DATABASE", "autoguard")
+
+if not mongo_uri:
+    st.title("MongoDB setup required")
+    st.info(
+        "AutoGuard stores accounts, registered cars, predictions, and confirmed "
+        "failure reports in MongoDB. Configure MONGODB_URI before using the app."
+    )
+    st.markdown("Set `MONGODB_URI` in your environment or Streamlit secrets.")
+    st.code(
+        'MONGODB_URI = "mongodb+srv://<user>:<password>@<cluster>/"\n'
+        'MONGODB_DATABASE = "autoguard"',
+        language="toml",
+    )
+    st.stop()
+
+try:
+    database = get_database(mongo_uri, database_name)
+except PyMongoError as exc:
+    st.error(
+        f"MongoDB connection failed ({type(exc).__name__}). "
+        "Check the connection string, network access, and database permissions."
+    )
+    st.stop()
 
 # ==================================================
 # LOAD MODEL
@@ -43,6 +105,7 @@ def reset_assessment():
         "risk_message",
         "prediction",
         "vehicle_inputs",
+        "assessment_id",
     ):
         st.session_state.pop(key, None)
 
@@ -279,6 +342,136 @@ div[data-testid="stRadio"] label:hover {
 
 
 # ==================================================
+# ACCOUNT ACCESS
+# ==================================================
+
+if "user_id" not in st.session_state:
+    st.markdown("## Welcome to AutoGuard")
+    st.caption("Sign in, or register with the car name and model you want to track.")
+
+    login_tab, register_tab = st.tabs(["Log in", "Register"])
+
+    with login_tab:
+        with st.form("login_form"):
+            login_email = st.text_input("Email", key="login_email")
+            login_password = st.text_input(
+                "Password", type="password", key="login_password"
+            )
+            login_submitted = st.form_submit_button("Log in")
+
+        if login_submitted:
+            try:
+                user = authenticate_user(database, login_email, login_password)
+            except PyMongoError as exc:
+                st.error(
+                    f"Login could not reach MongoDB ({type(exc).__name__}). "
+                    "Please try again."
+                )
+            else:
+                if user is None:
+                    st.error("Email or password is incorrect.")
+                else:
+                    st.session_state.pop("login_password", None)
+                    st.session_state["user_id"] = str(user["_id"])
+                    st.rerun()
+
+    with register_tab:
+        with st.form("register_form"):
+            register_email = st.text_input("Email", key="register_email")
+            register_password = st.text_input(
+                "Password (at least 8 characters)",
+                type="password",
+                key="register_password",
+            )
+            register_car_name = st.text_input(
+                "Car name *", placeholder="For example, Family car"
+            )
+            register_car_model = st.text_input(
+                "Car model *", placeholder="For example, Toyota Corolla"
+            )
+            register_submitted = st.form_submit_button("Create account")
+
+        if register_submitted:
+            try:
+                user_id = register_user(
+                    database,
+                    register_email,
+                    register_password,
+                    register_car_name,
+                    register_car_model,
+                )
+            except (UserAlreadyExistsError, ValueError) as exc:
+                st.error(str(exc))
+            except PyMongoError as exc:
+                st.error(
+                    f"Registration could not be saved to MongoDB "
+                    f"({type(exc).__name__}). Please try again."
+                )
+            else:
+                st.session_state.pop("register_password", None)
+                st.session_state["user_id"] = str(user_id)
+                st.rerun()
+    st.stop()
+
+try:
+    current_user = database.users.find_one(
+        {"_id": ObjectId(st.session_state["user_id"])},
+        {"email": 1, "vehicles": 1},
+    )
+except PyMongoError as exc:
+    st.error(
+        f"Could not load your account from MongoDB ({type(exc).__name__}). "
+        "Please refresh and try again."
+    )
+    st.stop()
+
+if current_user is None:
+    st.session_state.pop("user_id", None)
+    st.error("This account is no longer available. Please sign in again.")
+    st.stop()
+
+user_id = current_user["_id"]
+user_vehicles = current_user.get("vehicles", [])
+vehicles_by_id = {str(vehicle["_id"]): vehicle for vehicle in user_vehicles}
+
+with st.sidebar:
+    st.caption(f"Signed in as {current_user['email']}")
+    if st.button("Log out", key="logout"):
+        for key in (
+            "user_id",
+            "analyzed",
+            "assessment_id",
+            "login_password",
+            "register_password",
+        ):
+            st.session_state.pop(key, None)
+        st.rerun()
+
+    with st.expander("Register another car"):
+        with st.form("add_vehicle_form"):
+            new_car_name = st.text_input("Car name *", key="new_car_name")
+            new_car_model = st.text_input("Car model *", key="new_car_model")
+            add_car_submitted = st.form_submit_button("Save car")
+        if add_car_submitted:
+            try:
+                add_vehicle(database, user_id, new_car_name, new_car_model)
+            except ValueError as exc:
+                st.error(str(exc))
+            except PyMongoError as exc:
+                st.error(
+                    f"Car registration could not be saved to MongoDB "
+                    f"({type(exc).__name__})."
+                )
+            else:
+                st.success("Car saved.")
+                st.rerun()
+
+if not user_vehicles:
+    st.warning("Register a car in the sidebar before starting an assessment.")
+    st.stop()
+
+
+# ==================================================
 # HEADER
 # ==================================================
 
@@ -334,6 +527,21 @@ with centre:
     st.caption("Add the latest readings. We’ll summarize the estimated 30-day failure risk.")
 
     with st.form("vehicle_analysis_form"):
+
+        selected_vehicle_id = st.selectbox(
+            "Registered car",
+            options=list(vehicles_by_id),
+            format_func=lambda vehicle_id: (
+                f"{vehicles_by_id[vehicle_id]['name']} · "
+                f"{vehicles_by_id[vehicle_id]['model']}"
+            ),
+            key="assessment_vehicle_id",
+        )
+        selected_vehicle = vehicles_by_id[selected_vehicle_id]
+        st.caption(
+            "The vehicle readings below are optional. If you do not know a value, "
+            "leave its default; the model will still use the displayed baseline."
+        )
 
         input_col1, input_col2 = st.columns(2)
 
@@ -553,6 +761,34 @@ if analyze:
             "High potential failure risk detected."
         )
 
+    vehicle_inputs = {
+        "age": vehicle_age,
+        "mileage": mileage,
+        "service": months_since_service,
+        "temperature": engine_temperature,
+        "battery": battery_voltage,
+        "vibration": engine_vibration,
+        "repairs": previous_repair_history,
+    }
+
+    try:
+        assessment_id = save_assessment(
+            database,
+            user_id,
+            selected_vehicle,
+            {
+                "prediction": prediction,
+                "risk_percentage": risk_percentage,
+                "risk_level": risk_level,
+                "vehicle_inputs": vehicle_inputs,
+            },
+        )
+    except PyMongoError as exc:
+        st.error(
+            f"The assessment could not be saved to MongoDB "
+            f"({type(exc).__name__}). No saved result is available."
+        )
+        st.stop()
 
     # SAVE RESULTS
 
@@ -564,16 +800,8 @@ if analyze:
     st.session_state["recommendation"] = recommendation
     st.session_state["risk_message"] = risk_message
     st.session_state["prediction"] = prediction
-
-    st.session_state["vehicle_inputs"] = {
-        "age": vehicle_age,
-        "mileage": mileage,
-        "service": months_since_service,
-        "temperature": engine_temperature,
-        "battery": battery_voltage,
-        "vibration": engine_vibration,
-        "repairs": previous_repair_history
-    }
+    st.session_state["assessment_id"] = str(assessment_id)
+    st.session_state["vehicle_inputs"] = vehicle_inputs
 
 
 # ==================================================
@@ -750,6 +978,191 @@ else:
         </p>
     </div>
     """)
+
+
+# ==================================================
+# SAVED PREDICTIONS AND FAILURE OUTCOMES
+# ==================================================
+
+st.markdown("---")
+st.markdown("## Prediction history & confirmed failures")
+
+try:
+    recent_assessments = get_assessments(database, user_id)
+    open_assessments = get_open_assessments(database, user_id)
+    assessments_by_id = {record["_id"]: record for record in open_assessments}
+    assessments_by_id.update(
+        {record["_id"]: record for record in recent_assessments}
+    )
+    saved_assessments = sorted(
+        assessments_by_id.values(),
+        key=lambda record: record["assessed_at"],
+        reverse=True,
+    )
+    confirmed_failures = get_confirmed_failures(database, user_id)
+except PyMongoError as exc:
+    st.error(
+        f"Prediction history could not be loaded from MongoDB "
+        f"({type(exc).__name__})."
+    )
+    saved_assessments = []
+    confirmed_failures = []
+
+failure_summary = summarize_confirmed_failures(confirmed_failures)
+summary_columns = st.columns(4)
+summary_columns[0].metric(
+    "Confirmed failures", failure_summary["confirmed_count"]
+)
+summary_columns[1].metric(
+    "Average repair cost",
+    (
+        f"{failure_summary['average_repair_cost']:,.2f}"
+        if failure_summary["average_repair_cost"] is not None
+        else "—"
+    ),
+)
+summary_columns[2].metric(
+    "Most common failed component",
+    failure_summary["common_component"] or "—",
+)
+summary_columns[3].metric(
+    "Average days to failure",
+    (
+        f"{failure_summary['average_days_to_failure']:.1f}"
+        if failure_summary["average_days_to_failure"] is not None
+        else "—"
+    ),
+)
+
+if not saved_assessments:
+    st.caption("Your saved assessments will appear here.")
+
+for assessment in saved_assessments:
+    assessment_id = str(assessment["_id"])
+    assessed_at = assessment["assessed_at"]
+    if assessed_at.tzinfo is None:
+        assessed_at = assessed_at.replace(tzinfo=timezone.utc)
+    outcome = assessment.get("outcome", {})
+    vehicle_label = (
+        f"{assessment['vehicle_name']} · {assessment['vehicle_model']}"
+    )
+    with st.expander(
+        f"{vehicle_label} — {assessed_at.strftime('%Y-%m-%d %H:%M UTC')} "
+        f"— {assessment['risk_percentage']:.1f}% {assessment['risk_level']} risk"
+    ):
+        st.caption(
+            "Predicted failure within 30 days: "
+            + ("Yes" if assessment["prediction"] == 1 else "No")
+        )
+
+        if outcome.get("status") == "confirmed":
+            st.success(
+                f"Failure confirmed: {outcome['component']} "
+                f"on {outcome['failure_date'].strftime('%Y-%m-%d')}."
+            )
+            repair_cost = outcome.get("repair_cost")
+            st.write(
+                "Repair cost: "
+                + (f"{repair_cost:,.2f}" if repair_cost is not None else "Not reported")
+            )
+            if outcome.get("notes"):
+                st.caption(outcome["notes"])
+        elif assessment["prediction"] == 1:
+            deadline = assessment["update_deadline"]
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=timezone.utc)
+            now = datetime.now(timezone.utc)
+
+            if deadline > now and assessed_at >= now - timedelta(days=30):
+                st.caption(
+                    "If this predicted failure has occurred, confirm it by "
+                    f"{deadline.strftime('%Y-%m-%d %H:%M UTC')}."
+                )
+                default_failure_date = min(now.date(), deadline.date())
+                with st.form(f"confirm_failure_{assessment_id}"):
+                    failure_date = st.date_input(
+                        "Failure date",
+                        value=default_failure_date,
+                        min_value=assessed_at.date(),
+                        max_value=now.date(),
+                    )
+                    component_choice = st.selectbox(
+                        "Failed component",
+                        [
+                            "Engine",
+                            "Battery / electrical",
+                            "Transmission",
+                            "Brakes",
+                            "Cooling system",
+                            "Tires / suspension",
+                            "Other",
+                        ],
+                    )
+                    other_component = ""
+                    if component_choice == "Other":
+                        other_component = st.text_input("Describe the component *")
+                    include_repair_cost = st.checkbox(
+                        "Add repair cost (optional)"
+                    )
+                    repair_cost = None
+                    if include_repair_cost:
+                        repair_cost = st.number_input(
+                            "Repair cost (use your local currency)",
+                            min_value=0.0,
+                            step=50.0,
+                            format="%.2f",
+                        )
+                    failure_notes = st.text_area(
+                        "Additional details (optional)"
+                    )
+                    confirm_submitted = st.form_submit_button(
+                        "Confirm failure"
+                    )
+
+                if confirm_submitted:
+                    if component_choice == "Other" and not other_component.strip():
+                        st.error("Describe the failed component.")
+                    else:
+                        component = (
+                            f"Other: {other_component.strip()}"
+                            if component_choice == "Other"
+                            else component_choice
+                        )
+                        failure_datetime = datetime.combine(
+                            failure_date, datetime.min.time(), tzinfo=timezone.utc
+                        )
+                        try:
+                            updated = confirm_failure(
+                                database,
+                                user_id,
+                                assessment_id,
+                                failure_datetime,
+                                component,
+                                repair_cost,
+                                failure_notes,
+                            )
+                        except (ValueError, PyMongoError) as exc:
+                            st.error(
+                                str(exc)
+                                if isinstance(exc, ValueError)
+                                else "Failure confirmation could not be saved to MongoDB."
+                            )
+                        else:
+                            if updated:
+                                st.success("Failure report saved.")
+                                st.rerun()
+                            else:
+                                st.warning(
+                                    "This assessment can no longer be updated. "
+                                    "It may have expired or already been confirmed."
+                                )
+            else:
+                st.caption("The 30-day outcome update period has ended.")
+        else:
+            st.caption(
+                "Outcome confirmation is available only for assessments that "
+                "predicted a failure."
+            )
 
 
 # ==================================================
